@@ -2,13 +2,16 @@
 // Core counter for large inputs: single pass over the raw buffer, returns
 // the answer bytes. Lines up to 48 bytes are scanned and hashed word at
 // a time: DataView reads 4 bytes per step, a SWAR zero-byte test finds
-// the LF inside the word, and two interleaved FNV-1a chains over the
-// words (final partial word masked to the bytes before the LF) break
-// the multiply dependency. Longer lines are located with the native
-// memchr (Buffer.indexOf) and hashed from head/middle/tail words.
-// Equality is always verified byte-for-byte (word compares via the
-// same DataView) before a count is incremented, so sampled hashing
-// can only affect collision rates, never correctness. Slots are
+// the LF inside the word, and one FNV-1a chain over the words (final
+// partial word masked to the bytes before the LF) hashes every byte, so
+// structured lines sharing head/middle/tail words cannot collide en
+// masse the way sampled hashing does. Longer lines are located with the
+// native memchr (Buffer.indexOf) and hashed from head/middle/tail words.
+// Equality is always verified byte-for-byte before a count is
+// incremented (8-byte Float64 chunks for 8..64-byte lines, with a byte
+// recheck of any chunk that reads as zero or NaN, where float equality
+// alone would not prove byte equality), so sampled hashing of long
+// lines can only affect collision rates, never correctness. Slots are
 // stride-3 [hash, start+1, count] in one Int32Array; line length is
 // recovered from the terminator position, so it is not stored.
 // Top-10 extraction only visits slots that reached count 2 (the repeat
@@ -21,7 +24,7 @@
 module.exports = function run(buf) {
   const n = buf.length;
   const dv = new DataView(buf.buffer, buf.byteOffset, n);
-  const capDiv = n < 2500000 ? 16 : 64;
+  const capDiv = n < 2500000 ? 16 : 32;
   let cap = 1024;
   while (cap < 524288 && cap * capDiv < n) cap <<= 1;
   let mask = cap - 1;
@@ -50,7 +53,6 @@ module.exports = function run(buf) {
   let pos = 0;
   while (pos < n) {
     let h = 2166136261 | 0;
-    let h2 = 42424242 | 0;
     let i = pos;
     const lim = pos + 48 < n - 3 ? pos + 48 : n - 3;
     let end = -1;
@@ -64,12 +66,10 @@ module.exports = function run(buf) {
         const k = (31 - Math.clz32(z & -z)) >> 3;
         end = i + k;
         const masked = k === 0 ? 0 : w & ((1 << (k * 8)) - 1);
-        if (((i - pos) >> 2) & 1) h2 = Math.imul(h2 ^ masked, 16777619);
-        else h = Math.imul(h ^ masked, 16777619);
+        h = Math.imul(h ^ masked, 16777619);
         break;
       }
-      if (((i - pos) >> 2) & 1) h2 = Math.imul(h2 ^ w, 16777619);
-      else h = Math.imul(h ^ w, 16777619);
+      h = Math.imul(h ^ w, 16777619);
       i += 4;
     }
     if (end === -1) {
@@ -93,18 +93,16 @@ module.exports = function run(buf) {
           let w = 0;
           const chunk = end - j < 4 ? end - j : 4;
           for (let b = 0; b < chunk; b++) w |= buf[j + b] << (b * 8);
-          if (((j - pos) >> 2) & 1) h2 = Math.imul(h2 ^ w, 16777619);
-          else h = Math.imul(h ^ w, 16777619);
+          h = Math.imul(h ^ w, 16777619);
           j += 4;
         }
         if (len % 4 === 0) {
           // SWAR path hashes a masked zero word at the LF position.
-          if ((len >> 2) & 1) h2 = Math.imul(h2, 16777619);
-          else h = Math.imul(h, 16777619);
+          h = Math.imul(h, 16777619);
         }
-        h = Math.imul((h ^ h2) ^ len, 16777619);
+        h = Math.imul(h ^ len, 16777619);
       } else {
-        h = Math.imul((h ^ h2) ^ len, 16777619);
+        h = Math.imul(h ^ len, 16777619);
       }
       h ^= h >>> 16;
       h = Math.imul(h, 0x45d9f3b);
@@ -125,7 +123,7 @@ module.exports = function run(buf) {
           // Same length iff the stored line also terminates at s+len.
           if (s + len === n || buf[s + len] === 10) {
             let eq = true;
-            if (len >= 4) {
+            if (len > 64) {
               for (let j = 0; j + 4 < len; j += 4) {
                 if (dv.getUint32(s + j, true) !== dv.getUint32(pos + j, true)) {
                   eq = false; break;
@@ -133,6 +131,29 @@ module.exports = function run(buf) {
               }
               if (eq && dv.getUint32(s + len - 4, true) !==
                         dv.getUint32(pos + len - 4, true)) eq = false;
+            } else if (len >= 8) {
+              for (let j = 0; j + 8 < len; j += 8) {
+                const f = dv.getFloat64(s + j, true);
+                if (f !== dv.getFloat64(pos + j, true) || f === 0) {
+                  for (let b = 0; b < 8; b++) {
+                    if (buf[s + j + b] !== buf[pos + j + b]) { eq = false; break; }
+                  }
+                  if (!eq) break;
+                }
+              }
+              if (eq) {
+                const j = len - 8;
+                const f = dv.getFloat64(s + j, true);
+                if (f !== dv.getFloat64(pos + j, true) || f === 0) {
+                  for (let b = 0; b < 8; b++) {
+                    if (buf[s + j + b] !== buf[pos + j + b]) { eq = false; break; }
+                  }
+                }
+              }
+            } else if (len >= 4) {
+              if (dv.getUint32(s, true) !== dv.getUint32(pos, true) ||
+                  dv.getUint32(s + len - 4, true) !==
+                  dv.getUint32(pos + len - 4, true)) eq = false;
             } else {
               for (let j = 0; j < len; j++) {
                 if (buf[s + j] !== buf[pos + j]) { eq = false; break; }
@@ -156,14 +177,9 @@ module.exports = function run(buf) {
   }
   function lineCmp(aStart, aLen, bStart, bLen) {
     const m = aLen < bLen ? aLen : bLen;
-    if (m > 64) {
-      const d = buf.compare(buf, bStart, bStart + m, aStart, aStart + m);
+    for (let i = 0; i < m; i++) {
+      const d = buf[aStart + i] - buf[bStart + i];
       if (d !== 0) return d;
-    } else {
-      for (let i = 0; i < m; i++) {
-        const d = buf[aStart + i] - buf[bStart + i];
-        if (d !== 0) return d;
-      }
     }
     return aLen - bLen;
   }
