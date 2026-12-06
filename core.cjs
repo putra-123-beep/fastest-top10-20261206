@@ -26,6 +26,17 @@
 // distinct-heavy inputs. The final hash mix is a single xor-shift
 // for lines up to 48 bytes (their full-content FNV chain is already
 // well spread); sampled long-line hashes keep the stronger mix.
+// Adaptive deferred insertion: on large inputs a 4-window sample
+// (<=512 lines per window) estimates the distinct ratio. Only when
+// >95% of sampled lines are distinct does the counter switch to a
+// direct-mapped first-occurrence cache: a line seen for the first
+// time is recorded there and kept out of the main table, so
+// distinct-heavy inputs skip most table probes and equality checks.
+// An apparent second occurrence is verified byte-for-byte against
+// the recorded first occurrence before entering the table at count
+// 2 (a cache collision enters at count 1 instead), and recorded
+// singletons are merged into the top-10 when fewer than ten lines
+// repeat, so the result stays exact in both modes.
 module.exports = function run(buf) {
   const n = buf.length;
   const dv = new DataView(buf.buffer, buf.byteOffset, n);
@@ -37,6 +48,67 @@ module.exports = function run(buf) {
   let table = new Int32Array(cap * 3);
   let distinct = 0;
   let repeats = [];
+  // Sample 4 windows to pick a strategy: bloom-deferred insertion wins
+  // only when almost every line is distinct; packed keys win only for
+  // short lines; otherwise the plain table is fastest.
+  let mode = 0;
+  if (n >= 1048576) {
+    const win = 16384;
+    const seenTab = new Int32Array(4096);
+    let seenCount = 0;
+    let sLines = 0, sBytes = 0;
+    for (let k = 0; k < 4; k++) {
+      let s = (n * k) >> 2;
+      if (k) { const nl = buf.indexOf(10, s); if (nl === -1) break; s = nl + 1; }
+      const e = s + win < n ? s + win : n;
+      let p = s;
+      let wLines = 0;
+      while (p < e && wLines < 512) {
+        const nl = buf.indexOf(10, p);
+        if (nl === -1 || nl > e) break;
+        const len = nl - p;
+        if (len) {
+          let hh = 2166136261 | 0;
+          if (len <= 1024) {
+            let j = p;
+            const lim2 = nl - 3;
+            while (j < lim2) { hh = Math.imul(hh ^ dv.getUint32(j, true), 16777619); j += 4; }
+            let w = 0;
+            for (let b = j; b < nl; b++) w |= buf[b] << ((b - j) * 8);
+            hh = Math.imul(hh ^ w, 16777619);
+          } else {
+            hh = Math.imul(hh ^ dv.getUint32(p, true), 16777619);
+            hh = Math.imul(hh ^ dv.getUint32(p + (len >> 1), true), 16777619);
+            hh = Math.imul(hh ^ dv.getUint32(nl - 4, true), 16777619);
+          }
+          hh = Math.imul(hh ^ len, 16777619);
+          hh ^= hh >>> 16;
+          if (hh === 0) hh = 1;
+          let sslot = hh & 4095;
+          while (seenTab[sslot] !== 0 && seenTab[sslot] !== hh) sslot = (sslot + 1) & 4095;
+          if (seenTab[sslot] === 0) { seenTab[sslot] = hh; seenCount++; }
+          sLines++; sBytes += len; wLines++;
+        }
+        p = nl + 1;
+      }
+    }
+    if (sLines > 0) {
+      if (seenCount * 20 > sLines * 19) mode = 1; // >95% distinct
+    }
+  }
+  let bcap = 1024;
+  while (bcap < 2097152 && bcap * 16 < n) bcap <<= 1;
+  const bmask = bcap - 1;
+  const first = mode === 1 ? new Int32Array(bcap) : null;
+  let singlePos = new Int32Array(4096);
+  let singleLen = new Int32Array(4096);
+  let singleCount = 0;
+  const repeatFirst = [];
+  function eqLine(s, p, len) {
+    if (s + len !== n && buf[s + len] !== 10) return false;
+    for (let j = 0; j < len; j++) if (buf[s + j] !== buf[p + j]) return false;
+    return true;
+  }
   function grow() {
     const old = table;
     cap <<= 1;
@@ -112,15 +184,35 @@ module.exports = function run(buf) {
       }
       h ^= h >>> 16;
       if (len > 48) { h = Math.imul(h, 0x45d9f3b); h ^= h >>> 16; }
+      let defer = 0;
+      let fpos = 0;
+      if (mode === 1) {
+        const bslot = (h >>> 8) & bmask;
+        fpos = first[bslot];
+        if (fpos === 0) {
+          first[bslot] = pos + 1;
+          defer = 1;
+          if (repeats.length < 10) {
+            if (singleCount === singlePos.length) {
+              const np = new Int32Array(singlePos.length * 2); np.set(singlePos); singlePos = np;
+              const nl2 = new Int32Array(singleLen.length * 2); nl2.set(singleLen); singleLen = nl2;
+            }
+            singlePos[singleCount] = pos; singleLen[singleCount] = len; singleCount++;
+          }
+        }
+      }
+      if (!defer) {
       let slot = h & mask;
       let st = 0;
       for (;;) {
         const idx = slot * 3;
         const sp1 = table[idx + 1];
         if (sp1 === 0) {
+          const isRep = mode === 1 && eqLine(fpos - 1, pos, len);
           table[idx] = h;
-          table[idx + 1] = pos + 1;
-          table[idx + 2] = 1;
+          table[idx + 1] = isRep ? fpos : pos + 1;
+          table[idx + 2] = isRep ? 2 : 1;
+          if (isRep) { repeats.push(slot); repeatFirst.push(fpos - 1); }
           if (++distinct > growAt) grow();
           break;
         }
@@ -173,6 +265,7 @@ module.exports = function run(buf) {
         }
         slot = (slot + ++st) & mask;
       }
+      }
     }
     pos = end + 1;
   }
@@ -222,6 +315,14 @@ module.exports = function run(buf) {
       if (top.length === 10 && count < top[9][0]) continue;
       const start = sp1 - 1;
       consider(count, start, lineLen(start));
+    }
+  }
+  if (mode === 1 && repeats.length < 10) {
+    for (let i = 0; i < singleCount; i++) {
+      const p = singlePos[i];
+      let isRep = false;
+      for (let r = 0; r < repeatFirst.length; r++) if (repeatFirst[r] === p) { isRep = true; break; }
+      if (!isRep) consider(1, p, singleLen[i]);
     }
   }
   const parts = [];
