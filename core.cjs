@@ -1,109 +1,90 @@
 "use strict";
-// Core counter for large inputs: single pass over the raw buffer, returns
-// the answer bytes. Lines up to 48 bytes are scanned and hashed word at
-// a time: DataView reads 4 bytes per step, a SWAR zero-byte test finds
-// the LF inside the word, and one FNV-1a chain over the words (final
-// partial word masked to the bytes before the LF) hashes every byte, so
-// structured lines sharing head/middle/tail words cannot collide en
-// masse the way sampled hashing does. Longer lines are located with the
-// native memchr (Buffer.indexOf) and hashed from head/middle/tail words.
-// Equality is always verified byte-for-byte before a count is
-// incremented (8-byte Float64 chunks for 8..64-byte lines, with a byte
-// recheck of any chunk that reads as zero or NaN, where float equality
-// alone would not prove byte equality), so sampled hashing of long
-// lines can only affect collision rates, never correctness. Slots are
-// stride-3 [hash, start+1, count] in one Int32Array; line length is
-// recovered from the terminator position, so it is not stored.
-// Top-10 extraction only visits slots that reached count 2 (the repeat
-// list): if at least ten lines repeat, no count-1 line can place, so
-// the full table scan is skipped; otherwise it falls back to a full scan.
-// Initial capacity is sized by input size (small inputs are the
-// distinct-heavy ones, so they get a denser table) and growth triggers
-// at 85% load instead of 70%, avoiding a late rehash when the distinct
-// count lands just past the old threshold. Probing is quadratic
-// (triangular offsets, which cycle the whole power-of-two table):
-// it breaks up the primary clustering linear probing suffers on
-// distinct-heavy inputs. The final hash mix is a single xor-shift
-// for lines up to 48 bytes (their full-content FNV chain is already
-// well spread); sampled long-line hashes keep the stronger mix.
-// Adaptive deferred insertion: on inputs >=128 KiB a 4-window sample
-// (<=512 lines per window, <=128 under 1 MiB so sampling stays cheap
-// on small inputs) estimates the distinct ratio. Only when >90% of
-// sampled lines are distinct (>95% under 1 MiB, where the smaller
-// sample overstates distinctness) does the counter switch to a
-// direct-mapped first-occurrence cache: a line seen for the first
-// time is recorded there and kept out of the main table, so
-// distinct-heavy inputs skip most table probes and equality checks.
-// An apparent second occurrence is verified byte-for-byte against
-// the recorded first occurrence before entering the table at count
-// 2 (a cache collision enters at count 1 instead), and recorded
-// singletons are merged into the top-10 when fewer than ten lines
-// repeat, so the result stays exact in both modes.
+// Core counter: single pass over the raw buffer. Lines <=48B are scanned
+// and hashed word-at-a-time (SWAR LF test, FNV chain over masked words);
+// longer lines use memchr + head/mid/tail sampled hash. Equality is
+// always verified byte-for-byte (Float64 chunks 8..64B with byte recheck
+// of zero/NaN chunks) before counting. Stride-3 Int32Array table,
+// quadratic probing, repeat-list top-10 extraction. A 4-window sample
+// (extracted to its own function so the hot loop compiles cheaper in a
+// fresh process) estimates distinct ratio and average line length:
+// >90% distinct switches to deferred insertion via a direct-mapped
+// first-occurrence cache, and long-line inputs get a small table
+// instead of one sized by bytes. Exact in both modes.
+function sampleMode(buf, dv, n) {
+let mode = 0; let avgLen = 0;
+if (n >= 131072) {
+  const win = n < 1048576 ? 4096 : 16384;
+  const seenTab = new Int32Array(4096);
+  let seenCount = 0;
+  let sLines = 0, sBytes = 0;
+  for (let k = 0; k < 4; k++) {
+    let s = (n * k) >> 2;
+    if (k) { const nl = buf.indexOf(10, s); if (nl === -1) break; s = nl + 1; }
+    const e = s + win < n ? s + win : n;
+    let p = s;
+    let wLines = 0;
+    while (p < e && wLines < (n < 1048576 ? 128 : 512)) {
+      const nl = buf.indexOf(10, p);
+      if (nl === -1 || nl > e) break;
+      const len = nl - p;
+      if (len) {
+        let hh = 2166136261 | 0;
+        if (len <= 1024) {
+          let j = p;
+          const lim2 = nl - 3;
+          while (j < lim2) { hh = Math.imul(hh ^ dv.getUint32(j, true), 16777619); j += 4; }
+          let w = 0;
+          for (let b = j; b < nl; b++) w |= buf[b] << ((b - j) * 8);
+          hh = Math.imul(hh ^ w, 16777619);
+        } else {
+          hh = Math.imul(hh ^ dv.getUint32(p, true), 16777619);
+          hh = Math.imul(hh ^ dv.getUint32(p + (len >> 1), true), 16777619);
+          hh = Math.imul(hh ^ dv.getUint32(nl - 4, true), 16777619);
+        }
+        hh = Math.imul(hh ^ len, 16777619);
+        hh ^= hh >>> 16;
+        if (hh === 0) hh = 1;
+        let sslot = hh & 4095;
+        while (seenTab[sslot] !== 0 && seenTab[sslot] !== hh) sslot = (sslot + 1) & 4095;
+        if (seenTab[sslot] === 0) { seenTab[sslot] = hh; seenCount++; }
+        sLines++; sBytes += len; wLines++;
+      }
+      p = nl + 1;
+    }
+  }
+  if (sLines > 0) {
+    if (seenCount * 20 > sLines * (n < 1048576 ? 19 : 18)) mode = 1;
+  }
+  if (sLines > 0) avgLen = sBytes / sLines;
+}
+  return mode * 1000000 + (avgLen | 0);
+}
 module.exports = function run(buf) {
   const n = buf.length;
   const dv = new DataView(buf.buffer, buf.byteOffset, n);
+  let mode = 0;
+  let estLines = n >> 4;
+  let avgLen = 0;
+  if (n >= 131072) {
+    const sm = sampleMode(buf, dv, n);
+    mode = sm >= 1000000 ? 1 : 0;
+    avgLen = sm % 1000000;
+    if (avgLen > 0) estLines = (n / (avgLen + 1)) | 0;
+  }
   const capDiv = n < 2500000 ? 16 : 32;
   let cap = 1024;
-  while (cap < 524288 && cap * capDiv < n) cap <<= 1;
+  while (cap < 524288 && cap * capDiv < n && (avgLen <= 64 || cap < estLines * 4)) cap <<= 1;
   let mask = cap - 1;
   let growAt = (cap * 0.85) | 0;
   let table = new Int32Array(cap * 3);
   let distinct = 0;
   let repeats = [];
-  // Sample 4 windows to pick a strategy: bloom-deferred insertion wins
-  // only when almost every line is distinct; packed keys win only for
-  // short lines; otherwise the plain table is fastest.
-  let mode = 0;
-  if (n >= 131072) {
-    const win = n < 1048576 ? 4096 : 16384;
-    const seenTab = new Int32Array(4096);
-    let seenCount = 0;
-    let sLines = 0, sBytes = 0;
-    for (let k = 0; k < 4; k++) {
-      let s = (n * k) >> 2;
-      if (k) { const nl = buf.indexOf(10, s); if (nl === -1) break; s = nl + 1; }
-      const e = s + win < n ? s + win : n;
-      let p = s;
-      let wLines = 0;
-      while (p < e && wLines < (n < 1048576 ? 128 : 512)) {
-        const nl = buf.indexOf(10, p);
-        if (nl === -1 || nl > e) break;
-        const len = nl - p;
-        if (len) {
-          let hh = 2166136261 | 0;
-          if (len <= 1024) {
-            let j = p;
-            const lim2 = nl - 3;
-            while (j < lim2) { hh = Math.imul(hh ^ dv.getUint32(j, true), 16777619); j += 4; }
-            let w = 0;
-            for (let b = j; b < nl; b++) w |= buf[b] << ((b - j) * 8);
-            hh = Math.imul(hh ^ w, 16777619);
-          } else {
-            hh = Math.imul(hh ^ dv.getUint32(p, true), 16777619);
-            hh = Math.imul(hh ^ dv.getUint32(p + (len >> 1), true), 16777619);
-            hh = Math.imul(hh ^ dv.getUint32(nl - 4, true), 16777619);
-          }
-          hh = Math.imul(hh ^ len, 16777619);
-          hh ^= hh >>> 16;
-          if (hh === 0) hh = 1;
-          let sslot = hh & 4095;
-          while (seenTab[sslot] !== 0 && seenTab[sslot] !== hh) sslot = (sslot + 1) & 4095;
-          if (seenTab[sslot] === 0) { seenTab[sslot] = hh; seenCount++; }
-          sLines++; sBytes += len; wLines++;
-        }
-        p = nl + 1;
-      }
-    }
-    if (sLines > 0) {
-      if (seenCount * 20 > sLines * (n < 1048576 ? 19 : 18)) mode = 1;
-    }
-  }
   let bcap = 1024;
   while (bcap < 4194304 && bcap * 8 < n) bcap <<= 1;
   const bmask = bcap - 1;
   const first = mode === 1 ? new Int32Array(bcap) : null;
-  let singlePos = new Int32Array(4096);
-  let singleLen = new Int32Array(4096);
+  let singlePos = mode === 1 ? new Int32Array(4096) : null;
+  let singleLen = mode === 1 ? new Int32Array(4096) : null;
   let singleCount = 0;
   const repeatFirst = [];
   function eqLine(s, p, len) {
@@ -141,8 +122,6 @@ module.exports = function run(buf) {
       const x = w ^ 0x0a0a0a0a;
       const z = (x - 0x01010101) & ~x & 0x80808080;
       if (z) {
-        // Lowest flagged byte is the first LF (a borrow false-positive
-        // can only appear in a higher byte than a true LF).
         const k = (31 - Math.clz32(z & -z)) >> 3;
         end = i + k;
         const masked = k === 0 ? 0 : w & ((1 << (k * 8)) - 1);
@@ -163,11 +142,6 @@ module.exports = function run(buf) {
             Math.imul(dv.getUint32(end - 4, true), 0x85ebca6b) ^
             Math.imul(dv.getUint32(pos + (len >> 1), true), 0xc2b2ae35);
       } else if (i >= lim) {
-        // Scan stopped at the 48-byte cap or the buffer tail, not at
-        // an LF: finish the remaining masked words byte by byte so
-        // the hash matches the same line hashed by the SWAR path
-        // elsewhere in the buffer (covers the len===48 boundary,
-        // where the LF sits in the unscanned thirteenth word).
         let j = i;
         while (j < end) {
           let w = 0;
@@ -177,7 +151,6 @@ module.exports = function run(buf) {
           j += 4;
         }
         if (len % 4 === 0) {
-          // SWAR path hashes a masked zero word at the LF position.
           h = Math.imul(h, 16777619);
         }
         h = Math.imul(h ^ len, 16777619);
@@ -220,7 +193,6 @@ module.exports = function run(buf) {
         }
         if (table[idx] === h) {
           const s = sp1 - 1;
-          // Same length iff the stored line also terminates at s+len.
           if (s + len === n || buf[s + len] === 10) {
             let eq = true;
             if (len > 64) {
@@ -303,8 +275,6 @@ module.exports = function run(buf) {
     for (let r = 0; r < repeats.length; r++) {
       const idx = repeats[r] * 3;
       const count = table[idx + 2];
-      // Most repeaters never threaten tenth place; skip their length
-      // lookup (a memchr) entirely.
       if (top.length === 10 && count < top[9][0]) continue;
       const start = table[idx + 1] - 1;
       consider(count, start, lineLen(start));

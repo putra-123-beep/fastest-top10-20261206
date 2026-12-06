@@ -6,12 +6,15 @@
 // bijection, so string order is byte order); large inputs lazy-load
 // the raw-buffer core so small cases never pay its parse cost.
 const fs = require("fs");
-const SMALL_LIMIT = 16384;
+const SMALL_LIMIT = 131072;
 const TINY_LIMIT = 1024;
 const name = fs.readdirSync("/input")[0];
 const buf = fs.readFileSync("/input/" + name);
 let out;
 if (buf.length > SMALL_LIMIT) {
+  // Fresh-process CPU is mostly JIT: Maglev's compile cost outweighs
+  // its gain on these one-shot runs, so skip that tier.
+  try { require("v8").setFlagsFromString("--no-maglev"); } catch (e) {}
   out = require("./core.cjs")(buf);
 } else if (buf.length > TINY_LIMIT) {
   const counts = new Map();
