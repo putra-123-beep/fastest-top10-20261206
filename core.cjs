@@ -20,7 +20,12 @@
 // Initial capacity is sized by input size (small inputs are the
 // distinct-heavy ones, so they get a denser table) and growth triggers
 // at 85% load instead of 70%, avoiding a late rehash when the distinct
-// count lands just past the old threshold.
+// count lands just past the old threshold. Probing is quadratic
+// (triangular offsets, which cycle the whole power-of-two table):
+// it breaks up the primary clustering linear probing suffers on
+// distinct-heavy inputs. The final hash mix is a single xor-shift
+// for lines up to 48 bytes (their full-content FNV chain is already
+// well spread); sampled long-line hashes keep the stronger mix.
 module.exports = function run(buf) {
   const n = buf.length;
   const dv = new DataView(buf.buffer, buf.byteOffset, n);
@@ -43,7 +48,8 @@ module.exports = function run(buf) {
       const sp1 = old[i + 1];
       if (!sp1) continue;
       let slot = old[i] & mask;
-      while (table[slot * 3 + 1]) slot = (slot + 1) & mask;
+      let st = 0;
+      while (table[slot * 3 + 1]) slot = (slot + ++st) & mask;
       table[slot * 3] = old[i];
       table[slot * 3 + 1] = sp1;
       table[slot * 3 + 2] = old[i + 2];
@@ -105,9 +111,9 @@ module.exports = function run(buf) {
         h = Math.imul(h ^ len, 16777619);
       }
       h ^= h >>> 16;
-      h = Math.imul(h, 0x45d9f3b);
-      h ^= h >>> 16;
+      if (len > 48) { h = Math.imul(h, 0x45d9f3b); h ^= h >>> 16; }
       let slot = h & mask;
+      let st = 0;
       for (;;) {
         const idx = slot * 3;
         const sp1 = table[idx + 1];
@@ -165,7 +171,7 @@ module.exports = function run(buf) {
             }
           }
         }
-        slot = (slot + 1) & mask;
+        slot = (slot + ++st) & mask;
       }
     }
     pos = end + 1;
