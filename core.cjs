@@ -26,9 +26,11 @@
 // distinct-heavy inputs. The final hash mix is a single xor-shift
 // for lines up to 48 bytes (their full-content FNV chain is already
 // well spread); sampled long-line hashes keep the stronger mix.
-// Adaptive deferred insertion: on large inputs a 4-window sample
-// (<=512 lines per window) estimates the distinct ratio. Only when
-// >95% of sampled lines are distinct does the counter switch to a
+// Adaptive deferred insertion: on inputs >=128 KiB a 4-window sample
+// (<=512 lines per window, <=128 under 1 MiB so sampling stays cheap
+// on small inputs) estimates the distinct ratio. Only when >90% of
+// sampled lines are distinct (>95% under 1 MiB, where the smaller
+// sample overstates distinctness) does the counter switch to a
 // direct-mapped first-occurrence cache: a line seen for the first
 // time is recorded there and kept out of the main table, so
 // distinct-heavy inputs skip most table probes and equality checks.
@@ -52,8 +54,8 @@ module.exports = function run(buf) {
   // only when almost every line is distinct; packed keys win only for
   // short lines; otherwise the plain table is fastest.
   let mode = 0;
-  if (n >= 1048576) {
-    const win = 16384;
+  if (n >= 131072) {
+    const win = n < 1048576 ? 4096 : 16384;
     const seenTab = new Int32Array(4096);
     let seenCount = 0;
     let sLines = 0, sBytes = 0;
@@ -63,7 +65,7 @@ module.exports = function run(buf) {
       const e = s + win < n ? s + win : n;
       let p = s;
       let wLines = 0;
-      while (p < e && wLines < 512) {
+      while (p < e && wLines < (n < 1048576 ? 128 : 512)) {
         const nl = buf.indexOf(10, p);
         if (nl === -1 || nl > e) break;
         const len = nl - p;
@@ -93,11 +95,11 @@ module.exports = function run(buf) {
       }
     }
     if (sLines > 0) {
-      if (seenCount * 20 > sLines * 19) mode = 1; // >95% distinct
+      if (seenCount * 20 > sLines * (n < 1048576 ? 19 : 18)) mode = 1;
     }
   }
   let bcap = 1024;
-  while (bcap < 2097152 && bcap * 16 < n) bcap <<= 1;
+  while (bcap < 4194304 && bcap * 8 < n) bcap <<= 1;
   const bmask = bcap - 1;
   const first = mode === 1 ? new Int32Array(bcap) : null;
   let singlePos = new Int32Array(4096);
